@@ -2,29 +2,33 @@ import os
 import io
 import tarfile
 import json
-import base64
 import tempfile
 import asyncio
+import base64
 from typing import List
 
 import docker
 from fastapi import FastAPI, UploadFile, File
 from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.middleware.cors import CORSMiddleware
+from dotenv import load_dotenv
 from groq import Groq
 
 # ----------------------------
-# Groq client (LLM interface)
+# Load environment variables
 # ----------------------------
-GROQ_API_KEY = "your-api-key"
-GROQ_MODEL_DEFAULT = "llama-3.3-70b-versatile"
+load_dotenv()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_MODEL_DEFAULT = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
 if not GROQ_API_KEY:
-    print("WARNING: GROQ_API_KEY is not set. Set it in the environment before starting.")
+    raise RuntimeError("Missing GROQ_API_KEY in environment. Please set it in .env")
 
+# Groq client
 _groq_client = Groq(api_key=GROQ_API_KEY)
 
 def groq_chat(messages, model: str = GROQ_MODEL_DEFAULT, temperature: float = 0.2, max_tokens: int = 1500) -> str:
+    """Call Groq chat API and return the content string."""
     resp = _groq_client.chat.completions.create(
         model=model,
         messages=messages,
@@ -39,10 +43,10 @@ def groq_chat(messages, model: str = GROQ_MODEL_DEFAULT, temperature: float = 0.
 _docker_client = None
 
 def _get_docker_client():
+    """Initialize Docker client and ensure python:3.11 image is available."""
     global _docker_client
     if _docker_client is None:
         _docker_client = docker.from_env()
-        # Pull image if not present
         try:
             _docker_client.images.get("python:3.11")
         except docker.errors.ImageNotFound:
@@ -51,16 +55,15 @@ def _get_docker_client():
 
 def call_python_script(script: str, timeout_sec: int = 90) -> str:
     """
-    Run python code in a fresh python:3.11 container.
-    Returns stdout (decoded utf-8). stderr is not returned.
+    Run Python code in an isolated python:3.11 Docker container.
+    Returns stdout as a UTF-8 string.
     """
     client = _get_docker_client()
 
-    script_name = "script.py"
     tarstream = io.BytesIO()
     with tarfile.open(fileobj=tarstream, mode="w") as tar:
         script_bytes = script.encode("utf-8")
-        tarinfo = tarfile.TarInfo(name=script_name)
+        tarinfo = tarfile.TarInfo(name="script.py")
         tarinfo.size = len(script_bytes)
         tar.addfile(tarinfo, io.BytesIO(script_bytes))
     tarstream.seek(0)
@@ -73,17 +76,10 @@ def call_python_script(script: str, timeout_sec: int = 90) -> str:
     try:
         container.start()
         container.put_archive(path="/tmp", data=tarstream.read())
-        exec_id = client.api.exec_create(container.id, cmd=f"python /tmp/{script_name}")
+        exec_id = client.api.exec_create(container.id, cmd="python /tmp/script.py")
         output = client.api.exec_start(exec_id, detach=False, stream=True)
-        # Stream output with a timeout
-        collected = []
-        loop = 0
-        for chunk in output:
-            collected.append(chunk)
-            loop += 1
-        # Note: docker SDK exec has no built-in timeout; outer request enforces total time.
-        out_bytes = b"".join(collected)
-        return out_bytes.decode("utf-8", errors="replace")
+        collected = b"".join(chunk for chunk in output)
+        return collected.decode("utf-8", errors="replace")
     finally:
         try:
             container.remove(force=True)
@@ -91,9 +87,9 @@ def call_python_script(script: str, timeout_sec: int = 90) -> str:
             pass
 
 # ----------------------------
-# FastAPI server
+# FastAPI setup
 # ----------------------------
-app = FastAPI()
+app = FastAPI(title="TDS Project 2 API", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"],
@@ -105,9 +101,9 @@ README_HINT = "POST multipart: questions.txt (required) + optional files; return
 def root():
     return PlainTextResponse(README_HINT)
 
-@app.post("/api/")
+@app.post("/")
 async def api(files: List[UploadFile] = File(...)):
-    timeout_sec = int(os.getenv("AGENT_TIMEOUT_SEC", "170"))  # leave headroom below 180s
+    timeout_sec = int(os.getenv("AGENT_TIMEOUT_SEC", "170"))
     try:
         return await asyncio.wait_for(handle_request(files), timeout=timeout_sec)
     except asyncio.TimeoutError:
@@ -120,10 +116,11 @@ async def handle_request(files: List[UploadFile]):
     qfile = next((f for f in files if f.filename and f.filename.lower().endswith("questions.txt")), None)
     if not qfile:
         return JSONResponse({"error": "questions.txt is required"}, status_code=400)
+
     attachments = [f for f in files if f is not qfile]
 
     with tempfile.TemporaryDirectory() as workdir:
-        # Save files
+        # Save questions.txt
         qpath = os.path.join(workdir, "questions.txt")
         with open(qpath, "wb") as w:
             w.write(await qfile.read())
@@ -135,56 +132,47 @@ async def handle_request(files: List[UploadFile]):
                 w.write(await f.read())
             saved_files.append(dst)
 
-        with open(qpath, "r", encoding="utf-8", errors="ignore") as r:
-            question_text = r.read()
+        question_text = open(qpath, "r", encoding="utf-8", errors="ignore").read()
 
         # 1) Planning step via Groq
-        system = (
+        system_msg = (
             "You are a data analyst agent. Read the question and local files, then respond with ONLY a JSON object:\n"
             '{"steps":[...],'
             '"python_blocks":[{"filename":"run1.py","code":"..."}],'
             '"final_format":"array|object",'
-            '"postprocess_instructions":"..."}\n'
-            "Rules:\n"
-            "- Python blocks must be self-contained: read local files using their basenames relative to the working dir provided.\n"
-            "- Perform scraping if required (use requests + BeautifulSoup with a User-Agent).\n"
-            "- Compute stats/plots in Python and print a SINGLE JSON object with interim results to stdout.\n"
-            "- If a plot is needed, ensure base64 data URI and keep image under 100,000 bytes.\n"
-            "- Do not include placeholders; include full runnable code."
+            '"postprocess_instructions":"..."}'
         )
-        user = (
-            f"Question (verbatim):\n{question_text}\n\n"
-            f"Working directory: {workdir}\n"
-            f"Files: " + ", ".join(os.path.basename(p) for p in saved_files) + "\n"
+        user_msg = (
+            f"Question:\n{question_text}\n"
+            f"Working dir: {workdir}\nFiles: {', '.join(os.path.basename(p) for p in saved_files)}\n"
             "Return strictly the planning JSON. No prose."
         )
 
         planning_json = groq_chat(
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
+            messages=[{"role": "system", "content": system_msg}, {"role": "user", "content": user_msg}],
             temperature=0.1,
             max_tokens=1200,
         )
 
-        # 2) Parse and run python blocks
         try:
             plan = json.loads(planning_json)
         except Exception:
-            # Fallback: treat model output as a single Python script
             plan = {"steps": [], "python_blocks": [{"filename": "run.py", "code": planning_json}], "final_format": "array"}
 
+        # 2) Run Python blocks
         interim = {}
-
-        # Ensure working dir context for scripts when they read local files:
-        # We prepend "import os; os.chdir('<workdir>')" to each block to ensure relative paths work.
         for i, block in enumerate(plan.get("python_blocks", [])):
-            code = block.get("code") or ""
+            code = block.get("code", "")
             safe_cd = f"import os\nos.chdir({json.dumps(workdir)})\n"
-            full_code = safe_cd + code
-            out = call_python_script(full_code)
-            # Expect a single JSON dict on stdout
+            out = call_python_script(safe_cd + code)
+
+            # If output file like output.png exists, encode it
+            image_path = os.path.join(workdir, "output.png")
+            if os.path.exists(image_path):
+                with open(image_path, "rb") as imgf:
+                    b64_img = base64.b64encode(imgf.read()).decode("utf-8")
+                interim["image_base64"] = b64_img
+
             try:
                 data = json.loads(out.strip())
                 if isinstance(data, dict):
@@ -194,12 +182,9 @@ async def handle_request(files: List[UploadFile]):
             except Exception:
                 interim[f"block_{i}_raw"] = out
 
-        # 3) Assemble final answer exactly as requested
+        # 3) Assemble final answer
         assembler_system = (
-            "You will be given the original question and the interim JSON results from Python runs. "
-            "Return ONLY the final answer in the exact schema requested by the question. "
-            "If the question asks for a JSON array, return an array; if it asks for a JSON object with specific keys, "
-            "return an object with exactly those keys. No prose."
+            "Given the question and interim JSON, return ONLY the final answer in the requested format. No prose."
         )
         assembler_user = json.dumps({
             "question": question_text,
@@ -209,26 +194,17 @@ async def handle_request(files: List[UploadFile]):
         })
 
         final_text = groq_chat(
-            messages=[
-                {"role": "system", "content": assembler_system},
-                {"role": "user", "content": assembler_user},
-            ],
+            messages=[{"role": "system", "content": assembler_system}, {"role": "user", "content": assembler_user}],
             temperature=0.0,
             max_tokens=1000,
         )
 
-        # Try to return JSON if applicable
         try:
-            final_obj = json.loads(final_text)
-            return JSONResponse(final_obj)
+            return JSONResponse(json.loads(final_text))
         except Exception:
-            # If it isn't JSON, return as text (the grader may expect JSON; this will surface issues)
-            return PlainTextResponse(final_text)
+            return JSONResponse(interim)  # fallback returns interim results
 
-# ---------------
-# Run (optional)
-# ---------------
 if __name__ == "__main__":
     import uvicorn
     port = int(os.getenv("PORT", "8000"))
-    uvicorn.run("app:app", host="0.0.0.0", port=port, reload=False)
+    uvicorn.run("app:app", host="0.0.0.0", port=port)
